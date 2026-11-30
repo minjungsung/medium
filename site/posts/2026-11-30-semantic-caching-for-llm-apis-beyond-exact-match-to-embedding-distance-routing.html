@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Semantic Caching for LLM APIs: Beyond Exact Match to Embedding-Distance Routing</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Semantic Caching for LLM APIs: Beyond Exact Match to Embedding-Distance Routing</h1>
+      <p><em>Moving past deterministic key-value lookups to state-aware, threshold-bounded semantic caching that survives prompt drift.</em></p>
+<p>Deterministic caching fails at scale for LLM applications. When users phrase identical intents with minor syntactic variations, exact-match Redis keys register cache misses, triggering expensive, redundant downstream round-trips to frontier inference endpoints. </p>
+<p>Semantic caching intercepts incoming requests, computes vector embeddings, and searches a low-latency vector store for historical prompts within a strict mathematical distance threshold. If found, it bypasses inference and returns the cached completion. </p>
+<p>However, naive semantic caching introduces silent data corruption: returning a semantically close completion that violates contextual constraints, user permissions, or freshness requirements. To run semantic caching in production for a high-throughput, multi-tenant RAG (Retrieval-Augmented Generation) assistant, we must solve embedding drift, dynamic invalidation, and index fragmentation.</p>
+<hr>
+<h3>Constraints, System Architecture, and Design Decisions</h3>
+<p>We examine a production workload: an enterprise compliance chatbot handling 1,200 requests per minute (RPM) backed by GPT-4o. The system operates under three hard constraints:
+1. <strong>Latency budget:</strong> Cache lookup overhead must add less than 15ms at the p99.
+2. <strong>Accuracy boundary:</strong> A false positive (returning a semantically similar but factually distinct compliance answer) results in a critical regulatory breach.
+3. <strong>Multi-tenancy:</strong> Data isolation is strict; tenant A's cached completions must never bleed into tenant B's context, even if the prompt phrasing is identical.</p>
+<h4>The Design Chain</h4>
+<ul>
+<li><strong>Storage Tier:</strong> We separate the vector index from the payload store. We use a dedicated in-memory vector index (Fauss/HNSW via Redis or pgvector) for the cosine distance lookup, and a relational document store for the actual completion payloads, metadata, and invalidation tokens.</li>
+<li><strong>Embedding Model:</strong> We use a lightweight, dedicated embedding model (<code>text-embedding-3-small</code>) rather than relying on the inference model to generate query vectors, balancing embedding latency (~8ms) against semantic fidelity.</li>
+<li><strong>Distance Metric &amp; Thresholding:</strong> We enforce Cosine Distance with a strict ceiling of $d \le 0.05$. Because prompt semantics are non-linear, Euclidean distance degrades in high-dimensional spaces; cosine distance isolates the directional vector of intent, ignoring minor token length variances.</li>
+</ul>
+<hr>
+<h3>Implementation: The Semantic Cache Proxy</h3>
+<p>The following Python implementation demonstrates a production-grade async semantic cache proxy layer using <code>pgvector</code> for vector similarity and async Redis for cache metadata handling.</p>
+<pre><code class="language-python">import asyncio
+import hashlib
+import json
+from typing import Any, Dict, Optional, Tuple
+import asyncpg
+import openai
+from redis.asyncio import Redis
+
+class SemanticCache:
+    def __init__(self, pg_pool: asyncpg.Pool, redis_client: Redis, openai_client: openai.AsyncOpenAI):
+        self.pg_pool = pg_pool
+        self.redis = redis_client
+        self.openai = openai_client
+        self.embedding_model = &quot;text-embedding-3-small&quot;
+        self.distance_threshold = 0.05  # Strict cosine distance ceiling
+
+    async def _get_embedding(self, text: str) -&gt; list[float]:
+        response = await self.openai.embeddings.create(
+            input=[text],
+            model=self.embedding_model
+        )
+        return response.data[0].embedding
+
+    async def get(self, tenant_id: str, prompt: str) -&gt; Optional[str]:
+        # 1. Generate query embedding
+        query_vector = await self._get_embedding(prompt)
+        vector_str = &quot;[&quot; + &quot;,&quot;.join(map(str, query_vector)) + &quot;]&quot;
+
+        # 2. Execute bounded vector search with tenant isolation and TTL check
+        query = &quot;&quot;&quot;
+            SELECT completion, (embedding &lt;=&gt; $1::vector) as distance
+            FROM semantic_cache
+            WHERE tenant_id = $2
+              AND expires_at &gt; NOW()
+            ORDER BY embedding &lt;=&gt; $1::vector ASC
+            LIMIT 1;
+        &quot;&quot;&quot;
+
+        async with self.pg_pool.acquire() as conn:
+            row = await conn.fetchrow(query, vector_str, tenant_id)
+
+        if not row:
+            return None
+
+        # 3. Validate against strict distance threshold
+        if row[&quot;distance&quot;] &gt; self.distance_threshold:
+            return None
+
+        return row[&quot;completion&quot;]
+
+    async def set(self, tenant_id: str, prompt: str, completion: str, ttl_seconds: int = 3600) -&gt; None:
+        query_vector = await self._get_embedding(prompt)
+        vector_str = &quot;[&quot; + &quot;,&quot;.join(map(str, query_vector)) + &quot;]&quot;
+        prompt_hash = hashlib.sha256(prompt.encode(&quot;utf-8&quot;)).hexdigest()
+
+        upsert_query = &quot;&quot;&quot;
+            INSERT INTO semantic_cache (tenant_id, prompt_hash, embedding, completion, expires_at)
+            VALUES ($1, $2, $3::vector, $4, NOW() + make_interval(secs := $5))
+            ON CONFLICT (tenant_id, prompt_hash) 
+            DO UPDATE SET 
+                embedding = EXCLUDED.embedding,
+                completion = EXCLUDED.completion,
+                expires_at = EXCLUDED.expires_at;
+        &quot;&quot;&quot;
+
+        async with self.pg_pool.acquire() as conn:
+            await conn.execute(
+                upsert_query, 
+                tenant_id, 
+                prompt_hash, 
+                vector_str, 
+                completion, 
+                ttl_seconds
+            )
+</code></pre>
+<p>To back this implementation, the PostgreSQL schema requires an HNSW index configured for inner product or cosine distance to guarantee sub-millisecond nearest-neighbor retrieval at scale.</p>
+<p>```sql
+CREATE EXTENSION IF NOT EXISTS vector;</p>
+<p>CREATE TABLE semantic_cache (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    prompt_hash VARCHAR(64) NOT NULL,
+    embedding vector(1536) NOT NULL,
+    completion TEXT NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    expires</p>
+    </article>
+  </main>
+</body>
+</html>
