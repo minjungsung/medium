@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Production Vector Search at Scale: HNSW vs. IVF-PQ Trade-offs and Index Tuning</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Production Vector Search at Scale: HNSW vs. IVF-PQ Trade-offs and Index Tuning</h1>
+      <p><em>A senior engineer's guide to navigating memory bandwidth, index build constraints, and query-time performance for high-throughput multi-tenant vector databases.</em></p>
+<p>Choosing between Hierarchical Navigable Small World (HNSW) and Inverted File with Product Quantization (IVF-PQ) is no longer a matter of running a quick benchmark on a local laptop. At scale—defined here as 100 million 1536-dimensional float32 vectors (OpenAI <code>text-embedding-3-large</code> reduced via Matryoshka or stored raw)—the choice dictates your cloud infrastructure budget, memory footprints, deployment pipeline velocity, and tail-latency SLAs. </p>
+<p>This article walks through the exact reasoning chain, failure modes, and tuning parameters for operating these indexes in production under a strict 15ms p99 latency SLA at 5,000 queries per second (QPS).</p>
+<hr>
+<h2>Scenario &amp; Constraints</h2>
+<p>We are architecting the vector retrieval layer for a global enterprise search engine. 
+- <strong>Dataset Size:</strong> 100,000,000 vectors.
+- <strong>Dimensionality:</strong> $d = 1536$, data type <code>float32</code> (6KB per vector raw).
+- <strong>QPS:</strong> 5,000 read QPS, 50 write QPS (upserts/deletes).
+- <strong>SLAs:</strong> $\le 15\text{ms}$ p99 latency, $\ge 95\%$ recall@10.
+- <strong>Hardware Budget:</strong> Cost-optimized cloud nodes. Memory is our primary financial constraint; RAM is roughly 8x more expensive than high-throughput NVMe SSD storage per GB.</p>
+<p>Raw uncompressed storage for 100M vectors is $100,000,000 \times 1536 \times 4\text{ bytes} \approx 614.4\text{ GB}$ of vectors alone, excluding index metadata and graph structures. </p>
+<hr>
+<h2>The Reasoning Chain: HNSW vs. IVF-PQ</h2>
+<h3>1. The Memory Footprint Trap of HNSW</h3>
+<p>HNSW builds multi-layer proximity graphs. For $N = 100\text{M}$ and $d = 1536$, an HNSW index requires storing the raw vectors in RAM alongside the graph edges to compute exact distances during graph traversal.
+- <strong>RAM per vector:</strong> $614.4\text{ GB}$ (raw data) + graph overhead ($\approx 8$ bytes per link, with $M=32$, $M_0=64$, roughly $50\text{--}100\text{ GB}$ extra). Total RAM needed: $\approx 720\text{ GB}$.
+- <strong>Node Sizing:</strong> We would need at least 8 memory-optimized nodes (e.g., AWS <code>r6i.32xlarge</code> with 1024 GB RAM at ~$6.80/hour each), resulting in a prohibitive running cost.</p>
+<h3>2. The Compression Strategy of IVF-PQ</h3>
+<p>IVF-PQ tackles the memory problem by dividing the vector space into Voronoi cells via coarse quantization (IVF) and compressing the vectors using Product Quantization (PQ). 
+- We split our 1536-dimensional vectors into $m = 96$ sub-vectors of dimension $d^* = 16$.
+- Each sub-vector is quantized using a codebook of size $k^* = 256$ centroids (requiring 1 byte to store the centroid ID).
+- Total storage per vector: $96 \times 1\text{ byte} = 96\text{ bytes}$ (plus coarse centroid metadata).
+- <strong>Compression Ratio:</strong> $614.4\text{ GB} \to \approx 9.6\text{ GB}$ for the core vectors. </p>
+<p>This fits comfortably within a single node's RAM, enabling us to shift from memory-bound infrastructure to compute- and memory-bandwidth-bound infrastructure.</p>
+<hr>
+<h2>Implementation Details</h2>
+<p>Below is a production-grade Python implementation using <code>faiss</code> demonstrating how to build, tune, and query an IVF-PQ index with residual encoding, configured to meet our constraints.</p>
+<p>```python
+import numpy as np
+import faiss
+import time</p>
+<p>def create_production_ivfpq_index(
+    d: int = 1536,
+    nlist: int = 4096,
+    m: int = 96,
+    nbits: int = 8
+) -&gt; faiss.IndexIVFPQ:
+    """
+    Constructs an IVF-PQ index optimized for 100M 1536-dim float32 vectors.</p>
+<pre><code>Args:
+    d: Vector dimensionality.
+    nlist: Number of Voronoi cells (coarse quantizer).
+    m: Number of sub-quantizers (must divide d evenly: 1536 / 96 = 16).
+    nbits: Bits per sub-quantizer centroid index (8 bits = 256 centroids per subspace).
+"""
+assert d % m == 0, "Dimensionality must be divisible by number of sub-quantizers"
+
+# 1. Coarse Quantizer: Exact Euclidean distance search over centroids
+quantizer = faiss.IndexFlatL2(d)
+
+# 2. Main IVF-PQ Index
+# metric = METRIC_L2 (or METRIC_INNER_PRODUCT if normalized)
+index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)
+
+# Configure metric type explicitly
+index.metric_type = faiss.METRIC_INNER_PRODUCT
+
+return index
+</code></pre>
+<p>def train_and_populate_index(
+    index: faiss.IndexIVFPQ, 
+    training_data: np.ndarray, 
+    base_data: np.ndarray
+) -&gt; None:
+    """
+    Trains the PQ codebooks and coarse quantizer, then populates the index.
+    """
+    print(f"Training index with {training_data.shape[0]} vectors...")
+    start_time = time.time()</p>
+<pre><code># Training
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
