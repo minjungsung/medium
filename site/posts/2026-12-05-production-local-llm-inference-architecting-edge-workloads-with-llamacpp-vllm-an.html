@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Production Local LLM Inference: Architecting Edge Workloads with llama.cpp, vLLM, and Ollama</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Production Local LLM Inference: Architecting Edge Workloads with llama.cpp, vLLM, and Ollama</h1>
+      <p><em>Choosing the right inference engine for sub-50ms embedded and air-gapped edge deployments requires evaluating memory fragmentation, NUMA topology, and hardware quantization overheads rather than generic benchmark throughput.</em></p>
+<hr>
+<h2>The Production Scenario &amp; Constraints</h2>
+<p>We are architecting the inference subsystem for an industrial IoT edge gateway deployed in air-gapped manufacturing plants. The hardware target is a standardized ruggedized industrial PC: an AMD Ryzen Embedded 8845HS (8 Cores, 16 Threads, AMD Radeon 780M iGPU via ROCm) with 64GB of unified LPDDR5x RAM operating at 6400MT/s. </p>
+<p>Our application workload requires running a fine-tuned 8-billion parameter model (Llama-3-8B-Instruct, quantized to GGUF Q4_K_M) alongside a zero-shot classification model. </p>
+<h3>Operational Constraints</h3>
+<ol>
+<li><strong>Air-Gapped Infrastructure:</strong> Zero external network access. All model weights, runtimes, and dependencies must be packaged in a deterministic container image.</li>
+<li><strong>Thermal &amp; Power Envelope:</strong> Sustained power draw must not exceed 45W to prevent thermal throttling of the passive chassis.</li>
+<li><strong>Latency SLA:</strong> Time to First Token (TTFT) must be under 150ms for a 512-token prompt; inter-token generation latency (ITL) must maintain a strict P99 of $&lt; 25$ms to drive real-time telemetry anomaly parsing.</li>
+<li><strong>Memory Footprint:</strong> The entire system container, including the OS runtime and auxiliary services, cannot exceed 50GB of RAM allocation, leaving a hard ceiling of 14GB for LLM inference overhead (context caches, weights, and KV caches).</li>
+</ol>
+<hr>
+<h2>Engine Evaluation &amp; Design Reasoning</h2>
+<p>To satisfy these constraints, we evaluate three prominent runtimes: <strong>vLLM</strong>, <strong>Ollama</strong>, and <strong>llama.cpp</strong> (via its native C++ API and Python bindings).</p>
+<pre><code>+-----------------------------------------------------------------+
+|                       Edge Gateway Host                         |
+|  +-----------------------------------------------------------+  |
+|  |                    Container Runtime                      |  |
+|  |  +--------------------+  +-----------------------------+  |  |
+|  |  |     vLLM (ROCm)    |  |     llama.cpp (Backend)     |  |  |
+|  |  | (CUDA/ROCm PyTorch)|  | (Pure C/C++, BLAS, Vulkan)  |  |  |
+|  |  +--------------------+  +-----------------------------+  |  |
+|  |  +--------------------------------------------------+  |  |  |
+|  |  |                   Ollama Server                  |  |  |  |
+|  |  +--------------------------------------------------+  |  |  |
+|  +-----------------------------------------------------------+  |
++-----------------------------------------------------------------+
+</code></pre>
+<h3>vLLM</h3>
+<ul>
+<li><strong>Architecture:</strong> Python-centric framework leveraging PyTorch, optimized for server-grade discrete GPUs via PagedAttention.</li>
+<li><strong>Edge Fit:</strong> Poor. vLLM's memory management relies heavily on CUDA/ROCm memory allocators that expect discrete VRAM pools. On unified memory architectures (like AMD APUs or Apple Silicon), vLLM struggles with Host-to-Device memory mapping efficiency. Its startup overhead involves PyTorch JIT compilation checks and heavy initialization paths that consume excessive RAM and introduce a 10–15 second cold-start penalty.</li>
+</ul>
+<h3>Ollama</h3>
+<ul>
+<li><strong>Architecture:</strong> Go wrapper around a modified <code>llama.cpp</code> backend, exposing a clean REST/JSON API.</li>
+<li><strong>Edge Fit:</strong> Moderate. Ollama abstracts away runtime flags, making containerization trivial. However, its abstraction layer hides fine-grained thread allocation, NUMA node binding, and exact KV-cache quantization configurations. For production edge deployments requiring deterministic CPU/GPU core pinning and memory locking (<code>mlock</code>), Ollama's auto-tuning heuristics can lead to unpredictable latency spikes under heavy containerized resource contention.</li>
+</ul>
+<h3>llama.cpp</h3>
+<ul>
+<li><strong>Architecture:</strong> Pure C/C++ implementation with zero external runtime dependencies, supporting multiple backends (CUDA, ROCm, Vulkan, Metal, CPU BLAS).</li>
+<li><strong>Edge Fit:</strong> Excellent. <code>llama.cpp</code> operates directly on raw memory pointers, supports exact GGUF quantization formats down to 2 bits, and exposes low-level control over KV cache data types (<code>f16</code>, <code>q8_0</code>, <code>q4_0</code>). Its memory footprint is deterministic, and it initializes in under 200 milliseconds.</li>
+</ul>
+<p><strong>Decision:</strong> We select <strong>llama.cpp</strong> embedded directly via its C++ library or via a zero-overhead Python C-extension binding. We reject vLLM due to unified memory allocation inefficiencies and Ollama due to a lack of deterministic process/thread pinning control.</p>
+<hr>
+<h2>Implementation: Production llama.cpp Wrapper</h2>
+<p>To integrate <code>llama.cpp</code> into our edge daemon safely, we implement a robust C++ wrapper that manages model loading, thread affinity, and context allocation without leaking memory or violating our 45W thermal envelope by pegging all 16 hardware threads unnecessarily.</p>
+<p>```cpp</p>
+<h1>include <iostream></h1>
+<h1>include <vector></h1>
+<h1>include <string></h1>
+<h1>include <memory></h1>
+<h1>include <stdexcept></h1>
+<h1>include "llama.h"</h1>
+<p>class LlamaInferenceEngine {
+private:
+    llama_model* model_;
+    llama_context* ctx_;
+    llama_sampler* sparams_;
+    int32_t n_ctx_;</p>
+<p>public:
+    LlamaInferenceEngine(const std::string&amp; model_path, int32_t n_ctx, int32_t n_threads) {
+        llama_backend_init();</p>
+<pre><code>    llama_model_params model_params = llama_model_default_params();
+    model_params.use_mlock = true; // Prevent swapping to disk on edge devices
+
+    model_ = llama_model_load_from_file(model_path.c_str(), model_params);
+    if (!model_) {
+        throw std::runtime_error("Failed to load model from: " + model_path);
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
