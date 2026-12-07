@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Beyond Cosine Similarity: Production-Grade Hybrid Search with BM25, Dense Embeddings, and RRF</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Beyond Cosine Similarity: Production-Grade Hybrid Search with BM25, Dense Embeddings, and RRF</h1>
+      <p><em>A senior engineer's guide to building a fault-tolerant, high-throughput hybrid retrieval pipeline using PostgreSQL, sparse tokenization, and vector quantization.</em></p>
+<hr>
+<p>Most production retrieval systems fail not because their embedding models are weak, but because they treat search as a monolith. Dense vector search excels at capturing semantic intent, but it frequently fails on exact keyword lookups, SKUs, error codes, and niche domain terminology. Conversely, sparse retrieval (BM25) dominates exact matching but remains blind to synonyms and conceptual phrasing. </p>
+<p>To bridge this gap, we implement a hybrid search architecture that executes parallel BM25 and dense vector lookups, combining their outputs via Reciprocal Rank Fusion (RRF). </p>
+<hr>
+<h2>System Constraints &amp; Target Workload</h2>
+<p>We are designing the retrieval engine for a multi-tenant enterprise developer documentation platform under the following operational constraints:
+* <strong>Corpus Size:</strong> 50,000,000 documents (average size: 2KB markdown chunks).
+* <strong>Throughput:</strong> 500 queries per second (QPS) peak.
+* <strong>Latency SLA:</strong> P95 $\le$ 45ms for the retrieval phase.
+* <strong>Storage Budget:</strong> Vector indices must fit within RAM alongside the primary database instance to avoid paging penalties.
+* <strong>Infrastructure:</strong> PostgreSQL 16 with <code>pgvector</code> and <code>pg_trgm</code>/<code>tsvector</code> extensions, backed by an application tier written in Python (AsyncIO).</p>
+<hr>
+<h2>Architecture &amp; Reasoning Chain</h2>
+<p>We deliberately avoid dedicated multi-database topologies (e.g., Elasticsearch alongside Pinecone) to eliminate distributed transaction overhead, split-brain failure modes, and cross-datacenter latency penalties. Instead, we co-locate both indices inside PostgreSQL, leveraging native connection pooling and transactional consistency.</p>
+<ol>
+<li><strong>Dense Retrieval:</strong> We use <code>text-embedding-3-small</code> (1536 dimensions), compressed using Product Quantization (PQ) or Scalar Quantization (SQ8) inside <code>pgvector</code> to ensure memory efficiency.</li>
+<li><strong>Sparse Retrieval:</strong> We use PostgreSQL’s native <code>tsvector</code> with custom configurations for code and technical text tokenization.</li>
+<li><strong>Fusion:</strong> We execute both queries concurrently within a single database round-trip via a Postgres PL/pgSQL function, applying Reciprocal Rank Fusion (RRF) directly in the database to minimize network serialization overhead.</li>
+</ol>
+<hr>
+<h2>Implementation</h2>
+<p>The following database migration establishes the schema, indexes, and the hybrid search function utilizing RRF.</p>
+<pre><code class="language-sql">-- Enable necessary extensions
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_tsm;
+
+-- Create the primary document table
+CREATE TABLE documents (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id UUID NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    -- Pre-computed tsvector for BM25-equivalent text search
+    search_vector tsvector GENERATED ALWAYS AS (
+        setweight(to_english_vector(title), 'A') || 
+        setweight(to_english_vector(body), 'B')
+    ) STORED,
+    embedding vector(1536) NOT NULL
+);
+
+-- Index for sparse retrieval
+CREATE INDEX idx_documents_fts ON documents USING gin(search_vector);
+
+-- Index for dense retrieval using HNSW with half-precision (fp16/bit) or ivfflat.
+-- Here we use HNSW with vector cosine distance.
+CREATE INDEX idx_documents_embedding_hnsw ON documents 
+USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+
+CREATE INDEX idx_documents_tenant ON documents(tenant_id);
+
+-- RRF Hybrid Search Function
+CREATE OR REPLACE FUNCTION hybrid_search(
+    p_tenant_id UUID,
+    p_query_text TEXT,
+    p_query_embedding vector(1536),
+    p_match_count INT DEFAULT 20,
+    p_rrf_k INT DEFAULT 60
+)
+RETURNS TABLE (
+    id BIGINT,
+    title TEXT,
+    body TEXT,
+    rrf_score DOUBLE PRECISION
+) AS $$
+BEGIN
+    RETURN QUERY
+    WITH sparse_results AS (
+        SELECT 
+            d.id,
+            ROW_NUMBER() OVER (ORDER BY ts_rank_cd(d.search_vector, plainto_tsquery('english', p_query_text)) DESC) AS rank
+        FROM documents d
+        WHERE d.tenant_id = p_tenant_id 
+          AND d.search_vector @@ plainto_tsquery('english', p_query_text)
+        LIMIT 100
+    ),
+    dense_results AS (
+        SELECT 
+            d.id,
+            ROW_NUMBER() OVER (ORDER BY d.embedding &lt;=&gt; p_query_embedding ASC) AS rank
+        FROM documents d
+        WHERE d.tenant_id = p_tenant_id
+        ORDER BY d.embedding &lt;=&gt; p_query_embedding ASC
+        LIMIT 100
+    ),
+    combined AS (
+        SELECT 
+            COALESCE(s.id, dense_results.id) AS id,
+            COALESCE(1.0 / (p_rrf_k + s.rank), 0.0) AS sparse_score,
+            COALESCE(1.0 / (p_rrf_k + dense_results.rank), 0.0) AS dense_score
+        FROM sparse_results s
+        FULL OUTER JOIN dense_results ON s.id = dense_results.id
+    )
+    SELECT 
+        d.id,
+        d.title,
+        d.body,
+        (COALESCE(c.sparse_score, 0.0) + COALESCE(c.dense_score, 0.0)) AS rrf_score
+    FROM combined c
+    JOIN documents d ON d.id = c.id
+    ORDER BY rrf_score DESC
+    LIMIT p_match_count;
+END;
+$$ LANGUAGE plpgsql STABLE;
+</code></pre>
+<h3>Application-Tier Execution (Python AsyncIO)</h3>
+<p>To execute this safely under high concurrency, we use <code>asyncpg</code> with prepared statements and explicit timeout controls.</p>
+<p>```python</p>
+    </article>
+  </main>
+</body>
+</html>
