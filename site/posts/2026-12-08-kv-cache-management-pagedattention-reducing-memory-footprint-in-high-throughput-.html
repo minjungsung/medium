@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>KV Cache Management &amp; PagedAttention: Reducing Memory Footprint in High-Throughput LLM Serving</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>KV Cache Management &amp; PagedAttention: Reducing Memory Footprint in High-Throughput LLM Serving</h1>
+      <p><em>Unlocking 4x throughput gains under heavy concurrent transformer workloads by treating GPU memory fragmentation as an operating system paging problem.</em></p>
+<hr>
+<h3>The Problem Space and Reasoning Chain</h3>
+<p>When serving dense autoregressive Large Language Models (LLMs) like Llama-3-70B at scale, the primary system bottleneck is rarely raw compute (FLOPs). It is memory capacity and memory bandwidth. Specifically, during the generation phase, the Key-Value (KV) cache for every active request consumes a massive, dynamically growing footprint of High Bandwidth Memory (HBM).</p>
+<p>Consider a production serving setup for an enterprise RAG pipeline:
+- <strong>Model:</strong> Llama-3-70B (80 layers, 8 key-value heads, head dimension 128, FP16 precision).
+- <strong>Per-token KV cache size per layer:</strong> $2 \times \text{layers} \times \text{heads} \times \text{head_dim} \times \text{bytes_per_elem} = 2 \times 80 \times 8 \times 128 \times 2 = 327,680\text{ bytes} \approx 328\text{ KB/token}$.
+- <strong>Context Window:</strong> 4,096 tokens.
+- <strong>Maximum memory per request:</strong> $\approx 1.34\text{ GB}$ just for the KV cache.</p>
+<p>If an A100 GPU (80GB HBM) allocates 40GB for model weights and activation scratchpads, roughly 40GB remains for the KV cache. Under static, contiguous allocation schemes—where the system pre-allocates the maximum possible context length (e.g., 4096 tokens) per request upon arrival—the maximum concurrent batch size (goodput) is capped at:</p>
+<p>$$\frac{40\text{ GB}}{1.34\text{ GB/request}} \approx 29 \text{ concurrent requests}$$</p>
+<p>This naive approach suffers from two fatal architectural flaws:
+1. <strong>Internal Fragmentation:</strong> Requests rarely consume their maximum allocated context length. If an average request completes after 512 tokens, 87.5% of the pre-allocated HBM sits idle, trapped inside the reserved contiguous block.
+2. <strong>External Fragmentation:</strong> Variable-length input prompts and output generations cause dynamic allocation and deallocation of variable-sized contiguous chunks, leading to holes in the memory space that cannot satisfy new incoming requests despite sufficient aggregate free bytes.</p>
+<p>To break this bottleneck, we must apply operating system virtual memory principles—specifically paging—to GPU tensor allocation. This article details the implementation, failure modes, and operational trade-offs of PagedAttention for production LLM serving.</p>
+<hr>
+<h3>Architectural Design: The Block Table and Physical KV Manager</h3>
+<p>To eliminate both internal and external fragmentation, we decouple the logical KV cache view seen by the attention layers from the physical layout in GPU memory. </p>
+<pre><code>Logical KV Cache (Per Request):
+[ Block 0 ] -&gt; [ Block 1 ] -&gt; [ Block 2 ]  (Contiguous to the model)
+
+Physical HBM Blocks (Non-contiguous pool):
+Block ID [14]: [ Slot 0 ... Slot 15 ]
+Block ID [02]: [ Slot 0 ... Slot 15 ]
+Block ID [89]: [ Slot 0 ... Slot 15 ]
+
+Block Table (Maps Logical -&gt; Physical):
+Request A: [ 14, 02, 89 ]
+</code></pre>
+<p>We partition the KV cache into fixed-size physical blocks. Let each block hold KV vectors for a fixed number of tokens, $B$ (e.g., $B = 16$). 
+- <strong>Logical View:</strong> The attention mechanism sees a contiguous sequence of tokens.
+- <strong>Physical View:</strong> The KV cache is stored in non-contiguous physical blocks of size $B$.
+- <strong>Block Table:</strong> A per-request lookup table that maps logical block indices to physical block IDs.</p>
+<p>When computing FlashAttention variants over paged memory, the kernel cannot rely on standard pointer arithmetic. It must accept the block table as an input tensor and perform indirect memory lookups per token index within the CUDA kernel.</p>
+<hr>
+<h3>Implementation: Non-Trivial Block Allocation and Custom Kernel Integration</h3>
+<p>Below is a production-grade Python implementation of a Paged Memory Manager and the corresponding PyTorch custom C++/CUDA integration hooks for managing physical block allocations and building block tables for inference engines.</p>
+<p>```python
+import torch
+import torch.nn as nn
+from typing import List, Dict, Tuple</p>
+<p>class PagedKVCacheManager:
+    """
+    Manages physical GPU memory blocks for KV cache storage, 
+    eliminating internal and external fragmentation.
+    """
+    def <strong>init</strong>(
+        self,
+        num_blocks: int,
+        block_size: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float16
+    ):
+        self.num_blocks = num_blocks
+        self.block_size = block_size
+        self.num_layers = num_layers
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.device = device
+        self.dtype = dtype</p>
+<pre><code>    # Allocate the unified physical KV cache pool:
+    # Shape: [num_layers, num_blocks, 2 (K and V), block_size, num_kv_heads, head_dim]
+    self.kv_cache_pool = torch.empty(
+        (num_layers, num_blocks, 2, block_size, num_kv_heads, head_dim),
+        dtype=dtype,
+        device=device
+    )
+
+    # Free block management using a simple stack-based freelist
+    self.free_block_ids: List[int] = list(range(num_blocks))
+    self.active_allocations: Dict[str, List[int]] = {}
+
+def allocate_request(self, request_id: str, initial_tokens: int) -&gt; List[int]:
+    """Allocates physical blocks for a new request based on its prompt length."""
+    num_needed = (initial_tokens + self.
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
