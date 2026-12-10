@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Building Reliable LLM Agents: Why State Machines Beat Autonomous ReAct Loops</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Building Reliable LLM Agents: Why State Machines Beat Autonomous ReAct Loops</h1>
+      <p><em>Autonomous ReAct loops fail in production due to compounding error states; replacing them with strict, state-machine-driven execution graphs guarantees determinism, inspectability, and provable convergence.</em></p>
+<h2>The Failure of Autonomous ReAct</h2>
+<p>The Reason-Act (ReAct) paradigm—where an LLM dynamically decides its next step in an unbounded loop—is fundamentally unsuited for mission-critical backend workflows. When an agent is handed a prompt, a toolbelt, and a <code>while</code> loop, it inevitably succumbs to three catastrophic failure modes at scale: <strong>infinite tool-call recursion</strong>, <strong>state drift</strong> via unvalidated intermediate reasoning, and <strong>context window pollution</strong> from stale debugging traces. </p>
+<p>In a production environment processing financial transactions or provisioning cloud infrastructure, we cannot afford an agent that "gets creative" when a secondary API returns a 504 Gateway Timeout. We need deterministic control flow where the LLM's capability is bounded strictly to semantic transformation and parameter extraction, while the orchestration runtime enforces structural integrity. </p>
+<p>This article outlines how to abandon autonomous loops in favor of a Deterministic Finite Automaton (DFA) combined with structured outputs, applied to a concrete, high-stakes domain: an automated cloud incident remediation agent that investigates alerts, queries telemetry, and applies infrastructure patches.</p>
+<h2>System Architecture and State Model</h2>
+<p>We model our remediation agent as an explicit state machine. The LLM is never allowed to dictate the global control flow. Instead, the runtime defines the states, and the LLM acts purely as a state transition validator and parameter generator <em>within</em> permitted paths.</p>
+<pre><code>       +-----------------------+
+       |   STATE: ANALYZING    |
+       +-----------+-----------+
+                   |
+        [LLM Extracts Params]
+                   |
+                   v
+       +-----------------------+
+       |   STATE: EXECUTING    | &lt;----+
+       +-----------+-----------+      |
+                   |                  |
+           [Tool Execution]           | [Retry / Next Step]
+                   |                  |
+                   v                  |
+       +-----------------------+      |
+       |  STATE: EVALUATING    | -----+
+       +-----------+-----------+
+                   |
+           [Max Retries Hit]
+                   |
+                   v
+       +-----------------------+
+       |   STATE: ESCALATING   |
+       +-----------------------+
+</code></pre>
+<h3>Constraints &amp; Assumptions</h3>
+<ol>
+<li>The execution substrate is stateless; all workflow state must be persisted externally (e.g., PostgreSQL with row-level locking) between transitions.</li>
+<li>Tool execution is idempotent or wrapped in compensation logic.</li>
+<li>LLM calls use constrained decoding (via JSON Schema enforcement) to guarantee schema-compliant outputs.</li>
+</ol>
+<h2>Implementation: The State Machine Runtime</h2>
+<p>Below is a production-grade, asynchronous Python implementation of a state machine agent runner using Pydantic for validation and strict state transition guards.</p>
+<p>```python
+import asyncio
+import json
+import logging
+from enum import Enum
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field</p>
+<p>logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("AgentRuntime")</p>
+<p>class AgentState(str, Enum):
+    INITIALIZING = "INITIALIZING"
+    DIAGNOSING = "DIAGNOSING"
+    REMEDIATING = "REMEDIATING"
+    VERIFYING = "VERIFYING"
+    COMPLETED = "COMPLETED"
+    ESCALATED = "ESCALATED"
+    FAILED = "FAILED"</p>
+<p>class TransitionRule(BaseModel):
+    from_state: AgentState
+    to_state: AgentState
+    allowed_actions: List[str]</p>
+<h1>Strict adjacency matrix for state transitions</h1>
+<p>VALID_TRANSITIONS = [
+    TransitionRule(from_state=AgentState.INITIALIZING, to_state=AgentState.DIAGNOSING, allowed_actions=["start_diagnosis"]),
+    TransitionRule(from_state=AgentState.DIAGNOSING, to_state=AgentState.REMEDIATING, allowed_actions=["apply_patch", "escalate"]),
+    TransitionRule(from_state=AgentState.DIAGNOSING, to_state=AgentState.DIAGNOSING, allowed_actions=["query_logs"]),
+    TransitionRule(from_state=AgentState.REMEDIATING, to_state=AgentState.VERIFYING, allowed_actions=["verify_health"]),
+    TransitionRule(from_state=AgentState.VERIFYING, to_state=AgentState.COMPLETED, allowed_actions=["close_incident"]),
+    TransitionRule(from_state=AgentState.VERIFYING, to_state=AgentState.REMEDIATING, allowed_actions=["retry_patch"]),
+    TransitionRule(from_state=AgentState.DIAGNOSING, to_state=AgentState.ESCALATED, allowed_actions=["escalate"]),
+    TransitionRule(from_state=AgentState.REMEDIATING, to_state=AgentState.ESCALATED, allowed_actions=["escalate"]),
+]</p>
+<p>class AgentContext(BaseModel):
+    incident_id: str
+    current_state: AgentState = AgentState.INITIALIZING
+    history: List[Dict[str, Any]] = Field(default_factory=list)
+    retry_counts: Dict[str, int] = Field(default_factory=dict)
+    telemetry_cache: Dict[str, Any] = Field(default_factory=dict)</p>
+<p>class LLMDecision(BaseModel):
+    next_action: str = Field(..., description="The exact action to take from the allowed list.")
+    reasoning: str = Field(..., description="Technical justification for the action.")
+    parameters: Dict[str, Any] = Field(default_factory=dict, description="Parameters required for the action.")</p>
+<p>class DeterministicAgentRuntime:
+    def <strong>init</strong>(self, incident_id: str, max_retries: int = 3):
+        self.context = AgentContext(incident_id=incident_id)
+        self.max_retries = max_retries</p>
+<pre><code>def _validate_transition(self, target_state: AgentState, action: str) -&gt; bool:
+    for rule in VALID_TRANSITIONS:
+        if rule.from_state == self.context.current_state and rule.to_state == target_state:
+            if action in rule.allowed_actions:
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
