@@ -1,4 +1,4 @@
-openai>=3.59.0
+openai>=3.62.2
 python-dotenv>=1.2.4
 requests>=2.34.2
 Markdown>=3.11.4
