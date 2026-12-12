@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Semantic Caching for LLM APIs: Beyond Exact Match to Approximate Nearest Neighbors</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Semantic Caching for LLM APIs: Beyond Exact Match to Approximate Nearest Neighbors</h1>
+      <p><em>Replacing costly LLM calls with sub-millisecond semantic retrieval requires solving vector drift, dynamic TTLs, and cross-tenant isolation at scale.</em></p>
+<p>Exact-match string caching for Large Language Model (LLM) APIs yields cache hit rates below 12% in production multi-user systems. Users paraphrase intents, append extraneous context, or alter prompt formatting while demanding identical semantic outputs. </p>
+<p>We must implement a semantic caching layer that intercepts API calls, embeds the prompt, queries an Approximate Nearest Neighbor (ANN) index, and validates semantic equivalence before serving cached completions. This article details the architectural pattern, failure modes, and implementation details for a production-grade semantic cache handling 5,000 requests per second with sub-50ms tail latency.</p>
+<hr>
+<h3>Constraints and System Assumptions</h3>
+<p>We target a multi-tenant B2B SaaS platform using Claude 3.5 Sonnet for automated code refactoring. 
+* <strong>Workload:</strong> 5,000 RPS peak, average prompt length of 1,200 tokens, average completion length of 400 tokens.
+* <strong>Cost Profile:</strong> Input tokens cost $3.00/M; output tokens cost $15.00/M. Uncached monthly spend exceeds $324,000.
+* <strong>Latency SLA:</strong> P99 end-to-end latency must not exceed 800ms. The semantic cache overhead must stay under 35ms.
+* <strong>Accuracy Constraint:</strong> A false-positive cache hit (serving a response meant for a semantically distinct prompt) results in corrupted code generation, which is a catastrophic failure mode. Precision takes precedence over recall.</p>
+<hr>
+<h3>Architecture &amp; Design Decisions</h3>
+<p>A naive semantic cache computes an embedding of the incoming prompt, queries a vector database for the top-1 match using cosine similarity, and returns the cached completion if the distance $\le \tau$ (where $\tau$ is a distance threshold). </p>
+<p>This design fails in production due to three core challenges:
+1. <strong>Curse of Dimensionality in Prompts:</strong> High-dimensional dense embeddings (e.g., OpenAI <code>text-embedding-3-large</code> or <code>gte-large</code>) capture broad semantic topics but often conflate critical constraints. For instance, "Refactor this Python function to use asyncio" and "Refactor this Python function to use multi-threading" yield a cosine similarity of $0.91$, yet require entirely different outputs.
+2. <strong>Dynamic Context Windows &amp; State:</strong> System prompts change independently of user prompts. A static cache key that combines system and user prompts invalidates too aggressively.
+3. <strong>Cache Invalidation:</strong> Codebases evolve. A cached refactoring based on an API schema from yesterday is invalid today.</p>
+<h4>The Dual-Stage Retrieval Pipeline</h4>
+<p>To maintain high precision without sacrificing latency, we implement a two-stage evaluation pipeline:
+1. <strong>Stage 1 (ANN Retrieval):</strong> Filter the vector store using HNSW (Hierarchical Navigable Small World) with a strict tenant isolation namespace. Retrieve the top-$K$ ($K=5$) candidates within a strict distance threshold $\tau_{ann} \le 0.12$ (using cosine distance).
+2. <strong>Stage 2 (Cross-Encoder Re-Ranking &amp; Guardrails):</strong> Pass the incoming prompt and the cached prompt candidates through a lightweight cross-encoder or structural AST validator. If semantic divergence is detected, or if the underlying entity versions differ, treat it as a cache miss.</p>
+<hr>
+<h3>Implementation</h3>
+<p>The following Python implementation uses Redis as both the vector index (via RediSearch) and the primary cache store, coupled with a local embedding client.</p>
+<p>```python
+import hashlib
+import json
+import logging
+from typing import Any, Dict, Optional, Tuple
+import numpy as np
+import redis
+from redis.commands.search.query import Query</p>
+<p>logger = logging.getLogger("semantic_cache")</p>
+<p>class ProductionSemanticCache:
+    def <strong>init</strong>(
+        self,
+        redis_client: redis.Redis,
+        embedding_client: Any,
+        distance_threshold: float = 0.12,
+        index_name: str = "llm_semantic_idx",
+    ):
+        self.redis = redis_client
+        self.embedder = embedding_client
+        self.threshold = distance_threshold
+        self.index_name = index_name</p>
+<pre><code>def _generate_embedding(self, text: str) -&gt; np.ndarray:
+    # Assumes embedder returns a normalized float32 numpy array of dimension 1536
+    vector = self.embedder.encode(text)
+    if not isinstance(vector, np.ndarray):
+        vector = np.array(vector, dtype=np.float32)
+    return vector / np.linalg.norm(vector)
+
+def _get_tenant_prefix(self, tenant_id: str) -&gt; str:
+    return f"tenant:{tenant_id}:cache"
+
+def get(self, tenant_id: str, system_prompt: str, user_prompt: str) -&gt; Optional[str]:
+    full_text = f"{system_prompt}\n---\n{user_prompt}"
+    query_vector = self._generate_embedding(full_text)
+
+    # Construct RediSearch KNN query
+    # We search within the specific tenant namespace using tag indexing
+    base_query = f"@tenant_id{{{tenant_id}}}=&gt;[KNN 1 @vector $vec AS vector_score]"
+    q = (
+        Query(base_query)
+        .return_fields("vector_score", "completion", "user_prompt_hash")
+        .sort_by("vector_score")
+        .dialect(2)
+    )
+
+    try:
+        params = {"vec": query_vector.astype(np.float32).tobytes()}
+        results = self.redis.ft(self.index_name).search(q, query_params=params)
+
+        if not results or len(results.docs) == 0:
+            return None
+
+        best_match = results.docs[0]
+        distance = float(best_match.vector_score)
+
+        if distance &gt; self.threshold:
+            logger.info("Cache miss: distance %.4f exceeds threshold %.4f", distance, self.threshold)
+            return None
+
+        logger
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
