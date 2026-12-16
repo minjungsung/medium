@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>LLM-as-a-Judge in CI/CD: Building Automated Evaluation Pipelines That Correlate with Human Preference</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>LLM-as-a-Judge in CI/CD: Building Automated Evaluation Pipelines That Correlate with Human Preference</h1>
+      <p><em>Achieving high Human-Judge alignment in continuous integration by treating evaluations as deterministic, version-controlled assertions rather than vibe checks.</em></p>
+<p>Integrating Large Language Models into user-facing pipelines introduces a non-deterministic regression risk. Traditional test suites—asserting exact string matches or schema validity—fail to capture semantic correctness, tone, and instruction-following. To prevent regressions, teams deploy LLM-as-a-Judge systems inside CI/CD. However, a naive implementation fails: developers quickly lose trust when the judge exhibits positional bias, verbosity bias, or low correlation with actual human preference.</p>
+<p>This article details the design and implementation of a production-grade LLM-as-a-Judge evaluation pipeline targeting a single, concrete workload: an enterprise SQL generation microservice that translates natural language queries into complex PostgreSQL. We will examine how to engineer an evaluation harness that achieves $\ge 85\%$ correlation with human expert preference while executing in under 3 minutes per commit.</p>
+<hr>
+<h3>The Scenario and Constraints</h3>
+<p><strong>System:</strong> A text-to-SQL service used by data analysts. Inputs are natural language prompts; outputs are parameterized PostgreSQL queries plus an execution plan validation.</p>
+<p><strong>Constraints:</strong>
+1. <strong>CI Time budget:</strong> The evaluation pipeline must complete in $\le 180$ seconds for a pull request containing up to 50 test cases.
+2. <strong>Alignment:</strong> The judge must exhibit $\ge 85\%$ Cohen's kappa or Spearman rank correlation against a golden dataset annotated by senior data engineers.
+3. <strong>Cost ceiling:</strong> Evaluation cost must not exceed $\$0.05$ per test case.
+4. <strong>Determinism:</strong> The CI pipeline must run with a temperature of $0.0$ on the judge model, utilizing structured output schemas to eliminate parsing failures.</p>
+<hr>
+<h3>Reasoning Chain: From Vibe Checks to Assertions</h3>
+<ol>
+<li><strong>The Problem:</strong> Early iterations used a single prompt asking <code>GPT-4o</code> to rate a generated SQL query from 1 to 5. This failed because of extreme score inflation (most answers received 4s or 5s) and sensitivity to prompt wording.</li>
+<li><strong>Decomposition:</strong> Evaluation must be broken down into orthogonal, binary, or rubricked dimensions rather than a holistic score. For SQL generation, we evaluate: <em>Syntax Validity</em> (can it parse?), <em>Schema Compliance</em> (does it use correct tables/joins?), and <em>Semantic Equivalence</em> (does it return the expected result set?).</li>
+<li><strong>Judge Model Selection:</strong> Using the same model family for generation and judging introduces self-bias. If <code>Claude 3.5 Sonnet</code> generates the SQL, <code>GPT-4o</code> or a specialized open-weight judge (like <code>Prometheus-2</code>) must evaluate it, or we must use execution-based validation where possible.</li>
+<li><strong>Mitigating Biases:</strong> We neutralize positional bias (judges favoring the first option in pairwise comparisons) by running dual evaluations with swapped inputs and averaging the logits or structured outputs.</li>
+</ol>
+<hr>
+<h3>Implementation: The Evaluation Harness</h3>
+<p>The following Python implementation demonstrates a production evaluation runner that executes deterministic validation alongside structured LLM-as-a-Judge scoring, using Pydantic for rigid output parsing.</p>
+<pre><code class="language-python">import os
+import json
+from typing import List, Dict, Any, Optional
+from pydantic import BaseModel, Field
+from openai import OpenAI
+
+client = OpenAI(api_key=os.environ.get(&quot;OPENAI_API_KEY&quot;))
+
+class JudgeCriterion(BaseModel):
+    criterion_name: str
+    passed: bool
+    reasoning: str = Field(..., description=&quot;Step-by-step logical deduction for the score.&quot;)
+
+class SQLJudgeResponse(BaseModel):
+    criteria: List[JudgeCriterion]
+    overall_score: float = Field(..., ge=0.0, le=1.0)
+    critical_flaws: List[str]
+
+JUDGE_SYSTEM_PROMPT = &quot;&quot;&quot;
+You are a senior database administrator and SQL auditor. 
+Evaluate the generated PostgreSQL query against the reference schema, user prompt, and reference query.
+You must be strict, objective, and ignore stylistic preferences that do not impact correctness or performance.
+&quot;&quot;&quot;
+
+def evaluate_sql_generation(
+    prompt: str,
+    generated_sql: str,
+    reference_sql: str,
+    schema_definition: str
+) -&gt; SQLJudgeResponse:
+    user_content = json.dumps({
+        &quot;user_prompt&quot;: prompt,
+        &quot;schema&quot;: schema_definition,
+        &quot;reference_sql&quot;: reference_sql,
+        &quot;generated_sql&quot;: generated_sql
+    })
+
+    # Enforce temperature 0.0 and structured JSON schema output
+    response = client.beta.chat.completions.parse(
+        model=&quot;gpt-4o&quot;,
+        messages=[
+            {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: JUDGE_SYSTEM_PROMPT},
+            {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user_content}
+        ],
+        response_format=SQLJudgeResponse,
+        temperature=0.0
+    )
+
+    return response.choices[0].message.parsed
+
+if __name__ == &quot;__main__&quot;:
+    # Example execution simulation
+    sample_prompt = &quot;Find the top 5 customers by total lifetime order value in 2025.&quot;
+    sample_gen = &quot;SELECT c.customer_id, SUM(o.total) as total_val FROM customers c JOIN orders o ON c.id = o.customer_id WHERE o.date &gt;= '2025-01-01' GROUP BY c.customer_id ORDER BY total_val DESC LIMIT 5;&quot;
+    sample_ref = &quot;SELECT customer_id, SUM(total) FROM orders WHERE date &gt;= '2025-01-01' GROUP BY customer_id ORDER BY 2 DESC LIMIT 5;&quot;
+    sample_schema = &quot;CREATE TABLE customers (id INT); CREATE TABLE orders (customer_id INT, total DECIMAL, date DATE);&quot;
+
+    result = evaluate_sql_generation(sample_prompt, sample_gen, sample_ref, sample_schema)
+    print(json.dumps(result.dict(), indent=2))
+</code></pre>
+<hr>
+<h3>Pairwise Comparison Harness for Regressions</h3>
+<p>When validating code changes to prompts or system instructions, absolute grading fails due to rubric drift. We implement a pairwise Elo-rating evaluation harness that compares the baseline model output</p>
+    </article>
+  </main>
+</body>
+</html>
