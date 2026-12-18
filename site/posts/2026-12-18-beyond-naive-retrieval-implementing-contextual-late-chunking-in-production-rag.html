@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Beyond Naive Retrieval: Implementing Contextual Late Chunking in Production RAG</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Beyond Naive Retrieval: Implementing Contextual Late Chunking in Production RAG</h1>
+      <p><em>To achieve semantic precision at scale, we must stop severing text chunks from their document-level context and move past the computational waste of standard late-interaction pipelines.</em></p>
+<p>Standard Retrieval-Augmented Generation (RAG) pipelines built on fixed-size chunking and dense vector similarity are hitting a hard ceiling. In production systems processing complex technical documentation, legal briefs, or enterprise codebases, standard chunking systematically destroys semantic context. </p>
+<p>When you slice a 50,000-token document into 512-token segments with 64-token overlaps, you create a fundamental fragmentation problem. Pronouns lose their antecedents, definitions become detached from the terms they define, and cross-reference markers (e.g., "as defined in Section 4.2") point to nothing. </p>
+<p>This article outlines the architectural evolution from naive chunking to Contextual Retrieval and Late Chunking, culminating in a production-ready implementation of <em>Contextual Late Chunking</em> that bridges long-context embedding models with efficient vector indexes.</p>
+<h2>The Scenario and Architectural Constraints</h2>
+<p>We are designing the retrieval engine for a multi-tenant enterprise intelligence platform processing 500,000 internal engineering documents (RFCs, post-mortems, API specs) daily. </p>
+<p><strong>Constraints:</strong>
+1. <strong>P99 Latency Budget:</strong> End-to-end retrieval must complete in under 120ms.
+2. <strong>Precision Over Recall:</strong> False positives in code-base context retrieval cause catastrophic hallucination in downstream LLM code-generation steps.
+3. <strong>Infrastructure Budget:</strong> GPU inference costs for embedding generation must not scale linearly with raw document token length using unoptimized long-context forward passes.</p>
+<pre><code>[Naive Chunking] -&gt; Split by token count -&gt; Embed fragments -&gt; Index (Loses global context)
+[Contextual]     -&gt; Inject LLM context per chunk -&gt; Embed -&gt; Index (Massive API/Compute overhead)
+[Late Chunking]  -&gt; Process full doc via Long-Context LLM -&gt; Mean Pooling per token span -&gt; Index (Solves isolation, maintains efficiency)
+</code></pre>
+<h2>The Evolution of the Retrieval Bottleneck</h2>
+<h3>1. Naive Chunking</h3>
+<p>Splits text by semantic or syntactic boundaries (paragraphs, sentences) using fixed token lengths. 
+* <strong>The Failure Mode:</strong> A chunk reading <code>"The error rate spiked by 400% after this deployment."</code> lacks the context of <em>which</em> service experienced the spike.</p>
+<h3>2. Contextual Retrieval (Anthropic Style)</h3>
+<p>Prepends a locally-generated LLM summary of the global document to each chunk before embedding.
+* <strong>The Failure Mode:</strong> Running an LLM completion pass over every chunk in 500,000 documents introduces massive preprocessing latency and recurring token costs.</p>
+<h3>3. Late Chunking</h3>
+<p>Passes the entire document through a long-context transformer model (e.g., Jina-Embedding-v3 or modern BERT variants supporting 8k+ tokens) to generate token-level embeddings <em>first</em>, and then applies mean-pooling over the specific character spans of the chunks <em>second</em>.
+* <strong>The Advantage:</strong> Every token embedding in the chunk has already attended to the entire global document via self-attention layers.</p>
+<h2>Implementation: Contextual Late Chunking Pipeline</h2>
+<p>To implement Late Chunking programmatically, we must intercept the hidden states of a long-context transformer <em>after</em> the final attention layer but <em>before</em> the pooling operation. </p>
+<p>Below is a production-grade Python implementation utilizing HuggingFace <code>transformers</code> and <code>torch</code>. It processes a document, retains full-context token embeddings, and pools them based on character span maps.</p>
+<p>```python
+import torch
+from transformers import AutoModel, AutoTokenizer
+from typing import List, Dict, Any, Tuple</p>
+<p>class LateChunkingPipeline:
+    def <strong>init</strong>(self, model_name: str = "jinaai/jina-embeddings-v3", device: str = "cuda"):
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        self.model = AutoModel.from_pretrained(model_name, trust_remote_code=True).to(self.device)
+        self.model.eval()</p>
+<pre><code>def _get_span_mappings(self, text: str, chunks: List[str]) -&gt; List[Tuple[int, int]]:
+    """Maps character-level chunks back to token-level indices."""
+    mappings = []
+    current_idx = 0
+    for chunk in chunks:
+        start_char = text.find(chunk, current_idx)
+        if start_char == -1:
+            raise ValueError(f"Chunk not found in text: {chunk[:20]}...")
+        end_char = start_char + len(chunk)
+        mappings.append((start_char, end_char))
+        current_idx = end_char
+    return mappings
+
+@torch.no_grad()
+def embed_document(self, document: str, chunks: List[str]) -&gt; List[List[float]]:
+    # 1. Tokenize the entire document to preserve global attention context
+    inputs = self.tokenizer(
+        document,
+        return_tensors="pt",
+        return_offsets_mapping=True,
+        padding=True,
+        truncation=True,
+        max_length=8192
+    )
+
+    offset_mapping = inputs.pop("offset_mapping")[0].tolist()
+    inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+    # 2. Forward pass to get token-level hidden states (post final attention layer)
+    outputs = self.model(**inputs)
+    token_embeddings = outputs.last_hidden_state[0] # Shape: (seq_len, hidden_dim)
+
+    # 3. Map string chunks to character spans
+    span_mappings = self._get_span_mappings(document, chunks)
+    chunk_embeddings = []
+
+    # 4. Perform late chunking: pool token embeddings belonging to each span
+    for start_char, end_char in span_mappings:
+        token_indices = []
+        for idx, (token_start, token_end) in enumerate(
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
