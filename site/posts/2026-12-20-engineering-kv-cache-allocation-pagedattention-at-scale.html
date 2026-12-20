@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Engineering KV Cache Allocation: PagedAttention at Scale</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Engineering KV Cache Allocation: PagedAttention at Scale</h1>
+      <p><em>Moving from contiguous allocation to virtual memory paging in high-throughput LLM serving eliminates internal fragmentation and unlocks 4x higher concurrent request capacity.</em></p>
+<hr>
+<h3>The Constraints: KV Cache Memory Wall</h3>
+<p>In high-throughput LLM serving systems, memory bandwidth and capacity are the ultimate bottlenecks. Consider a production deployment of Llama-3-70B serving a sustained workload of 500 concurrent requests, each averaging 2,000 input tokens and 500 output tokens. </p>
+<p>Using FP16 precision, the Key-Value (KV) cache footprint for a single token per layer across 80 layers is calculated as:
+$$\text{Bytes per token} = 2 \text{ (Key and Value)} \times \text{num_layers} \times \text{num_heads} \times \text{head_dim} \times \text{bytes_per_element}$$
+For Llama-3-70B, this is $2 \times 80 \times 64 \times 128 \times 2 = 2.62 \text{ MB per token}$. </p>
+<p>For a context length of 2,500 tokens, a single request consumes $6.55 \text{ GB}$ of dedicated KV cache. Across 500 concurrent requests, the system demands $3.27 \text{ TB}$ of GPU memory just for the KV cache—far exceeding the physical VRAM available in an 8-way H100 node ($640 \text{ GB}$).</p>
+<p>Traditionally, systems allocated a contiguous memory block per request sized for the maximum possible sequence length (e.g., 4,096 or 8,192 tokens) upfront to avoid out-of-memory errors during generation. This approach suffers from two severe inefficiencies:
+1. <strong>Internal Fragmentation:</strong> Requests rarely reach the maximum sequence length. Pre-allocating for 8k tokens when the average length is 2.5k wastes over 68% of the allocated memory.
+2. <strong>External Fragmentation:</strong> Dynamic arrivals and departures of variable-length sequences leave non-contiguous free memory chunks that cannot be reclaimed by neighboring allocations.</p>
+<p>To break this memory wall, we must manage the KV cache like an operating system manages virtual memory: via paging.</p>
+<hr>
+<h3>Design: Operating System Principles Applied to Transformers</h3>
+<p>PagedAttention partitions the KV cache of each sequence into fixed-size <em>blocks</em> (analogous to virtual memory pages), where each block holds the KV vectors for a fixed number of tokens (e.g., 16 tokens per block). </p>
+<p>Instead of requiring a contiguous chunk of physical GPU memory, a sequence's KV cache is represented by a <em>logical-to-physical block table</em>. When the model generates a new token, the attention kernel indexes into the block table to resolve the physical memory addresses of past key and value vectors.</p>
+<pre><code>Logical Blocks (Sequence 1):  [Block 0] ---&gt; [Block 1] ---&gt; [Block 2]
+                                   |              |              |
+Physical Block Table:              v              v              v
+Pool of Physical Blocks:      [Block #14]    [Block #3]     [Block #88]
+</code></pre>
+<p>This architecture decouples logical continuity from physical placement. 
+- <strong>Memory Waste Reduction:</strong> Memory is allocated lazily on a per-block basis as tokens are generated. Internal fragmentation is bounded to the size of a single block (at most 16 tokens of waste).
+- <strong>Block Sharing (Prefix Caching):</strong> Multiple sequences sharing a common system prompt or prefix can point to the exact same physical blocks in memory, eliminating redundant computation and storage.</p>
+<hr>
+<h3>Implementation: Custom CUDA Paged Attention Kernel</h3>
+<p>Below is a production-grade PyTorch custom C++/CUDA extension pattern implementing the core pointer-arithmetic and block-lookup logic required for PagedAttention execution within the attention forward pass.</p>
+<pre><code class="language-cpp">#torch_bind.h
+#include &lt;torch/extension.h&gt;
+
+// Computes attention scores using a paged physical block table for the KV cache.
+torch::paged_attention_forward(
+    torch::Tensor&amp; query,          // [num_seqs, num_heads, head_size]
+    torch::Tensor&amp; key_cache,      // [num_blocks, num_kv_heads, head_size, block_size]
+    torch::Tensor&amp; value_cache,    // [num_blocks, num_kv_heads, head_size, block_size]
+    torch::Tensor&amp; block_tables,   // [num_seqs, max_num_blocks_per_seq]
+    torch::Tensor&amp; context_lens,   // [num_seqs]
+    int max_context_len,
+    float scale
+);
+</code></pre>
+<p>```cuda
+// paged_attention_kernel.cu</p>
+<h1>include <torch/extension.h></h1>
+<h1>include <cuda_runtime.h></h1>
+<h1>include <cuda_fp16.h></h1>
+<p>template <typename scalar_t>
+<strong>global</strong> void paged_attention_kernel(
+    const scalar_t* <strong>restrict</strong> q,          // [num_seqs, num_heads, head_size]
+    const scalar_t* <strong>restrict</strong> k_cache,    // [num_blocks, num_kv_heads, head_size, block_size]
+    const scalar_t* <strong>restrict</strong> v_cache,    // [num_blocks, num_kv_heads, head_size, block_size]
+    const int* <strong>restrict</strong> block_tables,    // [num_seqs, max_num_blocks_per_seq]
+    const int* <strong>restrict</strong> context_lens,    // [num_seqs]
+    scalar_t* <strong>restrict</strong> out,              // [num_seqs, num_heads, head_size]
+    const float scale,
+    const int num_heads,
+    const int num_kv_heads,
+    const int head_size,
+    const int block_size,
+    const int max_num_blocks_per_seq
+) {
+    // Thread identification
+    const int token_idx = blockIdx.x; // Corresponds to sequence index
+    const int head_idx = threadIdx.x; // Corresponds to attention head</p>
+<pre><code>if (token_idx &gt;= gridDim.x || head_idx
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
