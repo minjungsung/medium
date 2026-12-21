@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Speculative Decoding in Production: Throughput vs. Latency Trade-offs in Self-Hosted LLMs</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Speculative Decoding in Production: Throughput vs. Latency Trade-offs in Self-Hosted LLMs</h1>
+      <p><em>A systems-level guide to deploying draft-target speculative decoding in self-hosted vLLM environments, maximizing time-to-first-token (TTFT) and token-per-second (TPS) without memory fragmentation.</em></p>
+<hr>
+<h3>The Production Scenario</h3>
+<p>We operate a self-hosted LLM inference cluster running a 70B parameter target model (e.g., Llama-3-70B-Instruct) quantized to FP8, paired with a 1B parameter draft model (e.g., Llama-3-8B-Instruct or a custom distilled 1.5B model) on a single node of 8x NVIDIA H100 80GB SXM5 GPUs using Tensor Parallelism ($TP=8$). Our workload is mixed: high-concurrency API traffic (chat) interleaved with batch code-generation tasks. </p>
+<p>Our core constraint: Memory bandwidth saturation limits token generation to ~18 tokens/sec per GPU stream during auto-regressive decoding, while compute capacity ($PFLOPS$) sits idle waiting for memory fetches. Speculative decoding promises to hide this memory latency by letting the small draft model generate $K$ candidate tokens in parallel passes, which the large target model then verifies in a single forward pass.</p>
+<p>However, naive implementations destroy GPU cache efficiency, trigger OOMs via KV-cache fragmentation during variable sequence lengths, and cause tail latency ($p_{99}$) spikes when the draft acceptance rate drops below critical thresholds. </p>
+<hr>
+<h3>Constraints &amp; Reasoning Chain</h3>
+<ol>
+<li><strong>Memory Ceiling ($TP=8$ KV Cache Allocation):</strong>
+   A 70B FP8 model requires ~70GB for weights. 8x H100s provide 640GB VRAM. After weights, activations, and CUDA graphs, we have ~320GB left for the vLLM PagedAttention KV cache. Introducing a draft model consumes additional static VRAM (~2GB for 1B weights) and requires a synchronized secondary KV cache allocation pool.</li>
+<li><strong>Draft-Target Divergence Penalties:</strong>
+   If the draft model's vocabulary or tokenization drifts from the target model, the verification pass fails catastrophically, forcing token rollbacks and wasting compute cycles.</li>
+<li><strong>Batch Scheduling Asymmetry:</strong>
+   vLLM schedules requests in dynamic batches. Speculative decoding requires batch-level alignment: every sequence in the iteration step must either participate in speculation or fall back to standard decoding, lest the tensor shapes during the verification multi-token pass cause out-of-bounds kernel launches.</li>
+</ol>
+<hr>
+<h3>Implementation: Configuring and Tuning vLLM Speculative Decoding</h3>
+<p>We configure vLLM via its Python engine API, implementing draft-target verification with a lookahead window $K=5$.</p>
+<pre><code class="language-python">from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+import uvicorn
+from fastapi import FastAPI, HTTPException
+pydantic_settings = None # Assumed imported
+
+app = FastAPI()
+
+# System configuration for self-hosted H100 cluster
+engine_args = AsyncEngineArgs(
+    model=&quot;meta-llama/Llama-3-70b-Instruct-FP8&quot;,
+    speculative_model=&quot;meta-llama/Llama-3-8b-Instruct&quot;,
+    num_speculative_tokens=5,
+    speculative_draft_tensor_parallel_size=1, # Draft model fits on single GPU or runs replicated
+    tensor_parallel_size=8,
+    gpu_memory_utilization=0.90,
+    max_model_len=4096,
+    enforce_eager=False, # Enable CUDA graphs for target verification pass
+    kv_cache_dtype=&quot;fp8&quot;, # Crucial for freeing VRAM for draft KV cache
+)
+
+engine = AsyncLLMEngine.from_engine_args(engine_args)
+
+@app.post(&quot;/v1/generate&quot;)
+async def generate_text(prompt: str, max_tokens: int = 512):
+    sampling_params = SamplingParams(
+        temperature=0.0, # Speculative decoding efficiency drops at high temperature due to lower acceptance rates
+        max_tokens=max_tokens
+    )
+    request_id = f&quot;req-{id(prompt)}&quot;
+
+    results_generator = engine.generate(prompt, sampling_params, request_id)
+    final_output = None
+    async for request_output in results_generator:
+        final_output = request_output
+
+    return {
+        &quot;text&quot;: final_output.outputs[0].text,
+        &quot;metrics&quot;: {
+            &quot;prompt_tokens&quot;: len(final_output.prompt_token_ids),
+            &quot;output_tokens&quot;: len(final_output.outputs[0].token_ids),
+            &quot;spec_acceptance_rate&quot;: getattr(final_output, &quot;spec_metrics&quot;, {}).get(&quot;acceptance_rate&quot;, 0.0)
+        }
+    }
+
+if __name__ == &quot;__main__&quot;:
+    uvicorn.run(app, host=&quot;0.0.0.0&quot;, port=8000)
+</code></pre>
+<h3>Custom Draft Verification Interceptor</h3>
+<p>To prevent tail-latency degradation when the draft model generates out-of-distribution tokens, we implement a dynamic rollback hook that disables speculation when the rolling acceptance rate drops below 40% over a sliding window of 100 requests.</p>
+<p>```python
+import time
+from collections import deque
+from typing import List</p>
+<p>class AdaptiveSpeculationController:
+    def <strong>init</strong>(self, window_size: int = 100, threshold: float = 0.40):
+        self.acceptance_history = deque(maxlen=window_size)
+        self.threshold = threshold
+        self.speculation_active = True
+        self.last_evaluation = time.time()</p>
+<pre><code>def record_batch(self, accepted_tokens: int, proposed_tokens: int) -&gt; None:
+    if proposed_tokens == 0:
+        rate = 0.0
+    else:
+        rate = accepted_tokens / proposed_tokens
+    self.acceptance_history.append(rate)
+    self.evaluate_state()
+
+def evaluate_state(self) -&gt; None:
+    if len(self.acceptance_history) &lt; self.acceptance_history.
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
