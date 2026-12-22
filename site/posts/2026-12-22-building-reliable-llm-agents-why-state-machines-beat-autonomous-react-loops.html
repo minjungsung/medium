@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Building Reliable LLM Agents: Why State Machines Beat Autonomous ReAct Loops</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Building Reliable LLM Agents: Why State Machines Beat Autonomous ReAct Loops</h1>
+      <p><em>Deterministic finite-state choreography eliminates the drift, infinite loops, and hallucinated tool arguments that plague autonomous ReAct loops in production agentic systems.</em></p>
+<p>For the past two years, the industry-standard template for LLM agents has been the Reasoning and Acting (ReAct) loop. We hand an LLM a system prompt, a scratchpad, a suite of tools, and a loose instruction to "think step-by-step until the goal is achieved." In toy applications and prompt playgrounds, this looks like magic. In production—specifically when processing multi-step financial settlements, asynchronous data migrations, or complex incident triage—unconstrained ReAct loops are a liability. They suffer from semantic drift, execute hallucinated tool arguments, and routinely enter infinite loops of unproductive self-correction.</p>
+<p>If you are building production software where correctness, auditability, and deterministic failure domains matter, you must abandon autonomous loops. You need explicit state machine choreography where the LLM is restricted to classification, extraction, and generation within hard-coded transition boundaries.</p>
+<hr>
+<h3>The Production Scenario: Automated Enterprise Invoice Reconciliation</h3>
+<p>To make this concrete, let us examine a single, highly specific production workload: an automated invoice reconciliation agent. </p>
+<p><strong>The Workload:</strong> The system consumes a messy PDF invoice via email, extracts line items, queries an internal Enterprise Resource Planning (ERP) API to verify purchase orders, cross-references bank ledger entries, flags discrepancies exceeding a threshold, and either auto-approves the invoice or routes it to a human queue.</p>
+<p><strong>The Failure Mode of ReAct:</strong> An autonomous ReAct loop given these tools will frequently call the ERP API with malformed IDs, hallucinate database query parameters when an initial lookup returns empty, or get stuck in a loop trying to "re-reason" about a VAT tax code discrepancy indefinitely, burning thousands of tokens and timing out the HTTP request.</p>
+<hr>
+<h3>Constraints &amp; Architectural Design</h3>
+<p>When designing a production-grade agent for this workload, we must operate under strict constraints:
+1. <strong>Bounded State Space:</strong> Every valid path from ingestion to settlement must be modeled explicitly. There is no open-ended "thinking."
+2. <strong>Idempotent Tool Execution:</strong> Tools must be safely retryable, and state transitions must be logged transactionally.
+3. <strong>Strict Type Safety:</strong> LLM outputs must be coerced into strongly-typed schemas (via constrained decoding/JSON mode) before any state transition evaluation occurs.
+4. <strong>Human-in-the-Loop Interrupts:</strong> The state machine must natively support pausing execution, persisting state to disk/database, and resuming upon human authorization without losing context.</p>
+<p>Instead of letting the LLM decide <em>what to do next</em>, we use the LLM solely as a transition guard and a data extractor at specific, well-defined nodes. The orchestrator is a deterministic state machine; the LLM is merely a stateless calculation engine plugged into specific transition edges.</p>
+<hr>
+<h3>Implementation: State Machine Agent in Python</h3>
+<p>The following production-grade implementation uses a custom finite state machine framework combined with a structured LLM provider. It enforces strict transition rules for invoice reconciliation.</p>
+<p>```python
+import json
+import logging
+from enum import Enum
+from typing import Any, Dict, Optional, Tuple
+from pydantic import BaseModel, Field</p>
+<p>logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("InvoiceAgent")</p>
+<p>class State(str, Enum):
+    INGESTED = "INGESTED"
+    EXTRACTED = "EXTRACTED"
+    ERP_VERIFIED = "ERP_VERIFIED"
+    DISCREPANCY_FLAGGED = "DISCREPANCY_FLAGGED"
+    PENDING_HUMAN = "PENDING_HUMAN"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    FAILED = "FAILED"</p>
+<p>class Event(str, Enum):
+    PARSE_SUCCESS = "PARSE_SUCCESS"
+    PARSE_FAILED = "PARSE_FAILED"
+    VERIFY_MATCH = "VERIFY_MATCH"
+    VERIFY_MISMATCH = "VERIFY_MISMATCH"
+    ESCALATE = "ESCALATE"
+    HUMAN_APPROVE = "HUMAN_APPROVE"
+    HUMAN_REJECT = "HUMAN_REJECT"
+    SYSTEM_ERROR = "SYSTEM_ERROR"</p>
+<p>class ExtractionResult(BaseModel):
+    invoice_number: str = Field(..., description="The unique invoice identifier.")
+    vendor_name: str = Field(..., description="Name of the billing vendor.")
+    total_amount: float = Field(..., description="Total numerical amount due.")
+    po_number: Optional[str] = Field(None, description="Associated Purchase Order number.")</p>
+<p>class DecisionResult(BaseModel):
+    action: Event = Field(..., description="The next deterministic action to take based on verification.")
+    reasoning: str = Field(..., description="Concise justification for the routing decision.")</p>
+<p>class MockLLMClient:
+    """Simulates a constrained-decoding LLM provider (e.g., vLLM with JSON schema enforcement)."""
+    def complete_structured(self, prompt: str, schema: type[BaseModel]) -&gt; BaseModel:
+        logger.info(f"LLM Prompt received. Enforcing schema: {schema.<strong>name</strong>}")
+        # In a real system, call an LLM API with response_format={"type": "json_object"}
+        if schema == ExtractionResult:
+            return ExtractionResult(
+                invoice_number="INV-99887",
+                vendor_name="Acme Corp",
+                total_amount=15420.50,
+                po_number="PO-4411"
+            )
+        elif schema == DecisionResult:
+            return DecisionResult(
+                action=Event.VERIFY_MATCH,
+                reasoning="Line items match ERP purchase order totals within tolerance."
+            )
+        raise ValueError("Unknown schema requested")</p>
+<p>class InvoiceStateEngine:
+    def <strong>init</strong>(self, invoice_id: str):
+        self.invoice_id = invoice_id
+        self.current_state = State.INGESTED
+        self.context: Dict[str, Any] = {}
+        self.llm = MockLLMClient()</p>
+<pre><code>def transition(self, event: Event) -&gt; State:
+    valid_transitions = {
+        State.INGESTED: {Event.PARSE_SUCCESS: State.EXTRACTED, Event.
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
