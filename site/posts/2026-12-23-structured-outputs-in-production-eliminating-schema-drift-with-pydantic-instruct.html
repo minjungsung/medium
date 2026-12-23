@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Structured Outputs in Production: Eliminating Schema Drift with Pydantic, Instructor, and BAML</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Structured Outputs in Production: Eliminating Schema Drift with Pydantic, Instructor, and BAML</h1>
+      <p><em>Bridging the gap between probabilistic LLMs and deterministic business logic requires shifting schema enforcement from post-hoc parsing to compile-time guarantees.</em></p>
+<p>For a decade, senior engineers have treated software inputs as deterministic contracts: JSON schemas, protobufs, and SQL DDLs. Large Language Models break this invariant. They emit token distributions, not structured objects. When we ask an LLM to "extract invoice items," we are inviting schema drift—where field names mutate, types coerce unexpectedly, and nested arrays vanish halfway through generation. </p>
+<p>Post-hoc JSON parsing with <code>try/except</code> blocks is a naive mitigation that merely defers failure to downstream consumers. If you run mission-critical pipelines—such as parsing unstructured vendor invoices into an ERP system—relying on prompt engineering and hope is a resume-generating event.</p>
+<p>To achieve production-grade determinism, we must constrain the model's decoding trajectory or intercept token generation at the transport layer. This article explores how to eliminate schema drift by moving from standard API calls to strict, typed generation pipelines using Pydantic, Instructor, and BAML.</p>
+<h2>The Production Scenario: Automated Invoice Ingestion</h2>
+<p>We will examine a single high-throughput workload: extracting structured invoice data from multi-page PDF text dumps. 
+- <strong>Input:</strong> 5,000 raw text strings per hour extracted from heterogeneous supplier invoices.
+- <strong>Output:</strong> A validated, strongly typed <code>Invoice</code> domain model ready for double-entry bookkeeping insertion.
+- <strong>Constraints:</strong> Zero tolerance for type coercion failures (e.g., strings in numeric amount fields), mandatory line-item tax calculations, and strict P3 latency bounds under 2,500ms per document.</p>
+<p>We assume access to an OpenAI-compatible or local inference engine supporting constrained decoding (such as vLLM with <code>guided_decoding</code>).</p>
+<hr>
+<h2>The Evolution of Schema Enforcement</h2>
+<p>Let us trace the implementation path from raw API calls to robust, domain-safe generation, evaluating three paradigms.</p>
+<h3>1. Pydantic-Only (The Native Approach)</h3>
+<p>Using OpenAI's native <code>response_format={"type": "json_object"}</code> combined with a Pydantic validator guarantees valid JSON, but provides zero schema guarantee during token generation. The model can still return an empty object or omit required keys, forcing runtime validation exceptions.</p>
+<h3>2. Instructor (The Middleware Pattern)</h3>
+<p>Instructor wraps standard HTTP clients (like OpenAI or Anthropic), patching the API payload with JSON schemas derived from Pydantic models. It leverages function calling or constrained JSON modes, automatically retrying malformed outputs up to $N$ times using the raw validation error as corrective feedback in the next prompt turn.</p>
+<h3>3. BAML (The Domain-Specific Language Approach)</h3>
+<p>BAML (Boundary AI Modeling Language) decouples your prompt and schema definitions from application code entirely. It compiles into native Python (or TypeScript/Rust) client code, optimizes token generation via native engine integrations, and enforces type safety at compile time rather than runtime.</p>
+<hr>
+<h2>Implementation: Pydantic + Instructor</h2>
+<p>Instructor is an exceptional choice when you want to keep your domain models purely within Python’s Pydantic ecosystem while leveraging automatic error-correction loops.</p>
+<p>Here is a production-ready implementation of our invoice extraction engine using Pydantic and Instructor, complete with custom field validators to catch semantic drift (such as line-item totals not matching the invoice total).</p>
+<p>```python
+from decimal import Decimal
+from typing import List, Optional
+import instructor
+from openai import OpenAI
+from pydantic import BaseModel, Field, model_validator</p>
+<p>class LineItem(BaseModel):
+    description: str = Field(..., description="Detailed description of goods or services")
+    quantity: int = Field(..., gt=0)
+    unit_price: Decimal = Field(..., decimal_places=2, ge=Decimal('0.00'))
+    total_price: Decimal = Field(..., decimal_places=2, ge=Decimal('0.00'))</p>
+<pre><code>@model_validator(mode="after")
+def verify_line_total(self) -&gt; "LineItem":
+    expected = self.quantity * self.unit_price
+    if abs(expected - self.total_price) &gt; Decimal('0.01'):
+        raise ValueError(
+            f"Line total {self.total_price} does not match qty * unit_price ({expected})"
+        )
+    return self
+</code></pre>
+<p>class Invoice(BaseModel):
+    invoice_number: str = Field(..., description="Alphanumeric invoice identifier")
+    vendor_name: str = Field(..., description="Name of the issuing company")
+    line_items: List[LineItem] = Field(..., min_length=1)
+    subtotal: Decimal = Field(..., decimal_places=2)
+    tax: Decimal = Field(..., decimal_places=2, ge=Decimal('0.00'))
+    total: Decimal = Field(..., decimal_places=2)</p>
+<pre><code>@model_validator(mode="after")
+def verify_invoice_totals(self) -&gt; "Invoice":
+    calculated_subtotal = sum((item.total_price for item in self.line_items), Decimal('0.00'))
+    if abs(calculated_subtotal - self.subtotal) &gt; Decimal('0.01'):
+        raise ValueError(f"Sum of line items ({calculated_subtotal}) does not match subtotal ({self.subtotal})")
+
+    expected_total = self.subtotal + self.tax
+    if abs(expected_total - self.total) &gt; Decimal('0.01'):
+        raise ValueError(f"Subtotal + tax ({expected_total}) does not match total ({self.total})")
+    return self
+</code></pre>
+<h1>Initialize Instructor-patched client</h1>
+<p>client = instructor.from_openai(OpenAI(api_key="sk-..."))</p>
+<p>def extract_invoice(raw_text: str) -&gt; Invoice:
+    # max_retries triggers automatic self-correction loops on validation failure
+    invoice = client.chat.completions.create(
+        model="gpt-4o",
+        response_model=Invoice,
+        max_retries=3,
+        messages=[
+            {
+                "role": "system",
+                "content": "Extract structured invoice data from the provided text. Ensure all mathematical invariants hold."
+            },
+            {
+                "role": "user",</p>
+    </article>
+  </main>
+</body>
+</html>
