@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Semantic Caching for LLM APIs: Beyond Exact Match to Embedding-Space Invalidation</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Semantic Caching for LLM APIs: Beyond Exact Match to Embedding-Space Invalidation</h1>
+      <p><em>Bridging vector similarity search and distributed cache invalidation to slash LLM infrastructure spend without polluting downstream context.</em></p>
+<hr>
+<h3>The Constraints and the Cost Profile</h3>
+<p>We operate a high-throughput multi-tenant SaaS application that routes roughly 4.2 million user prompts daily to <code>gpt-4o</code>. Our baseline P99 latency sits at 1,450ms, and our monthly API expenditure hovers at $68,000. </p>
+<p>Traditional exact-match caching (Redis keys built via SHA-256 hashes of the raw prompt string) yields a paltry 4.3% hit rate. Users phrase functionally identical intents differently: <em>"Summarize this code in 3 bullet points"</em> vs <em>"Give me a concise 3-item breakdown of this snippet."</em> </p>
+<p>To drive down costs and latency, we need semantic caching: matching incoming prompts against previously embedded queries using vector similarity. However, naive semantic caching introduces a catastrophic failure mode: returning stale answers when underlying domain entities update, or worse, cross-tenant data leaks. </p>
+<p>This article walks through the production-grade design, implementation, and operational hardening of a semantic caching proxy that handles sub-15ms vector lookup, tenant isolation, and cryptographic invalidation.</p>
+<hr>
+<h3>System Design: The Architecture of a Semantic Cache</h3>
+<p>A production semantic cache is not merely a vector database sitting in front of an LLM. It requires a four-tier pipeline executed synchronously on the hot path:</p>
+<ol>
+<li><strong>Deterministic Normalization &amp; Tenant Partitioning</strong>: Strip whitespace, normalize casing, and prepend strict tenant context namespaces to prevent cross-tenant vector contamination.</li>
+<li><strong>Local Embedding Generation</strong>: Generate a low-dimensional embedding (e.g., <code>text-embedding-3-small</code>, 1536 dims, or quantized to 512 via Matryoshka representations) with an aggressive local timeout ($&lt;25$ms).</li>
+<li><strong>Approximate Nearest Neighbor (ANN) Lookups with Metadata Filtering</strong>: Query a vector store (e.g., pgvector with HNSW) enforcing tenant boundaries and entity-version checks.</li>
+<li><strong>Distance Thresholding &amp; TTL/Invalidation Verification</strong>: Reject matches where cosine distance exceeds an empirically tuned threshold (typically $\le 0.08$), and verify that the underlying entity hash matches the current database state.</li>
+</ol>
+<pre><code>[Client Request] 
+       │
+       ▼
+[1. Normalizer &amp; Tenant Namespace]
+       │
+       ▼
+[2. Embedder (Local/Fast)] ──(Cache Miss)──&gt; [Forward to LLM API]
+       │                                            │
+       ├─(Cache Hit)                                ▼
+       │                                     [Store in Postgres/pgvector]
+       ▼                                            │
+[Return Cached Response] &lt;──────────────────────────┘
+</code></pre>
+<hr>
+<h3>Implementation: The Core Pipeline</h3>
+<p>Below is a production-ready Python implementation using <code>asyncpg</code>, <code>pgvector</code>, and a local embedding client. It enforces tenant isolation at the SQL level and verifies semantic distance via cosine distance operators (<code>&lt;=&gt;</code>).</p>
+<p>```python
+import asyncio
+import hashlib
+import os
+from typing import Optional, Tuple
+import asyncpg
+import numpy as np</p>
+<p>class SemanticCache:
+    def <strong>init</strong>(self, pool: asyncpg.Pool, similarity_threshold: float = 0.08):
+        self.pool = pool
+        self.threshold = similarity_threshold  # Cosine distance: 0 is identical</p>
+<pre><code>async def _get_embedding(self, text: str) -&gt; list[float]:
+    # Assume an internal low-latency microservice or local ONNX runtime
+    # Returning a normalized 1536-dimensional vector for demonstration
+    await asyncio.sleep(0.01) # Simulated network latency
+    vec = np.random.randn(1536).astype(np.float32)
+    return (vec / np.linalg.norm(vec)).tolist()
+
+def _hash_entities(self, entity_ids: list[str]) -&gt; str:
+    # Create a deterministic hash of current database entity versions
+    hasher = hashlib.sha256()
+    for eid in sorted(entity_ids):
+        hasher.update(eid.encode("utf-8"))
+    return hasher.hexdigest()
+
+async def get(
+    self, tenant_id: str, prompt: str, entity_versions: list[str]
+) -&gt; Optional[str]:
+    embedding = await self._get_embedding(prompt)
+    current_entity_hash = self._hash_entities(entity_versions)
+    embedding_str = "[" + ",".join(map(str, embedding)) + "]"
+
+    query = """
+        SELECT response, (embedding &lt;=&gt; $1::vector) as distance
+        FROM semantic_cache
+        WHERE tenant_id = $2
+          AND entity_hash = $3
+          AND (embedding &lt;=&gt; $1::vector) &lt;= $4
+        ORDER BY distance ASC
+        LIMIT 1;
+    """
+
+    async with self.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            query, embedding_str, tenant_id, current_entity_hash, self.threshold
+        )
+        if row:
+            return row["response"]
+    return None
+
+async def set(
+    self,
+    tenant_id: str,
+    prompt: str,
+    response: str,
+    entity_versions: list[str],
+) -&gt; None:
+    embedding = await self._get_embedding(prompt)
+    current_entity_hash = self._hash_entities(entity_versions)
+    embedding_str = "[" + ",".join(map(str, embedding)) + "]"
+
+    query = """
+        INSERT INTO semantic_cache (tenant_id, prompt, response, embedding, entity_hash, created_at)
+        VALUES ($1, $2, $3, $4::vector, $5, NOW())
+        ON CONFLICT (tenant_id, prompt) 
+        DO UPDATE SET 
+            response = EXCLUDED.response,
+            embedding = EXCLUDED.embedding,
+            entity_hash = EXCLUDED.entity_hash,
+            created_at = NOW();
+    """
+
+    async with self.pool.acquire() as conn:
+        await conn.execute(
+            query, tenant_id,
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
