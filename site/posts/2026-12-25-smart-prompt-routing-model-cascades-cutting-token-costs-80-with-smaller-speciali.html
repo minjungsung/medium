@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Smart Prompt Routing &amp; Model Cascades: Cutting Token Costs 80% with Smaller Specialist Models</title>
+  <style>
+    /* Minimal styles for copy/paste/import */
+    body { margin: 0; font: 16px/1.7 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111; }
+    main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+    article > h1 { margin: 0 0 16px; line-height: 1.2; }
+    pre { overflow: auto; padding: 12px; background: #f6f8fa; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px 8px; }
+    a { word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Smart Prompt Routing &amp; Model Cascades: Cutting Token Costs 80% with Smaller Specialist Models</h1>
+      <p><em>Architecting a production-grade inference proxy that offloads 80% of enterprise support queries from frontier LLMs to fine-tuned local models without degrading semantic accuracy.</em></p>
+<p>Most enterprise LLM deployments suffer from a severe architectural anti-pattern: treating the Large Language Model inference endpoint as a monolithic, one-size-fits-all API. Routing a simple password-reset query or a basic syntax-checking request to a 400-billion-parameter frontier model like GPT-4o or Claude 3.5 Sonnet is an egregious waste of capital and compute. </p>
+<p>To achieve sustainable unit economics at scale, you must implement <strong>Smart Prompt Routing and Model Cascades</strong>. This is not a naive keyword-matching heuristic; it is an intelligent, multi-stage inference pipeline that classifies semantic intent, evaluates prompt complexity, and cascades requests through a hierarchy of models—from local, quantized specialist models up to frontier APIs only when confidence thresholds fail.</p>
+<hr>
+<h3>The Production Scenario &amp; Constraints</h3>
+<p>Consider an enterprise customer support platform processing 5 million user interactions per month. </p>
+<ul>
+<li><strong>Workload Characteristics:</strong> 65% are deterministic transactional queries (order status, returns, standard policy lookups); 20% require moderate contextual reasoning (multi-step troubleshooting, account configuration); 15% demand deep synthesis, creative resolution, or nuanced policy interpretation.</li>
+<li><strong>Latency SLA:</strong> p95 &lt; 800ms for the entire response lifecycle.</li>
+<li><strong>Cost Target:</strong> Reduce baseline inference spend from $0.03/1k tokens blended average down to &lt; $0.006/1k tokens.</li>
+<li><strong>Accuracy Constraint:</strong> Zero tolerance for hallucinated account policies; fallback to human agents must occur gracefully if confidence drops.</li>
+</ul>
+<hr>
+<h3>Reasoning Chain: From Constraints to Design</h3>
+<ol>
+<li><strong>Constraint Analysis:</strong> A flat API call to a frontier model for every request blows the budget. However, routing everything to a local 8B parameter model (e.g., Llama-3-8B-Instruct) causes accuracy to plummet on the 15% complex tail, driving up human-escalation rates.</li>
+<li><strong>The Cascade Hypothesis:</strong> We can combine a lightweight embedding-based router, a fast classification head, and a model cascade to route requests dynamically. </li>
+<li><strong>The Routing Strategy:</strong> <ul>
+<li><strong>Tier 0 (Deterministic):</strong> Regex/Exact Match (Cost: $0, Latency: &lt;1ms).</li>
+<li><strong>Tier 1 (Local Specialist):</strong> Llama-3-8B-Instruct hosted on vLLM with Tensor Parallelism (Cost: ~$0.0002/1k tokens, Latency: ~120ms). Handles Tiers 0 and 1 semantic intent.</li>
+<li><strong>Tier 2 (Frontier Fallback):</strong> Claude 3.5 Sonnet or GPT-4o, invoked <em>only</em> when Tier 1 outputs low semantic confidence or signals an unresolvable out-of-distribution state.</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h3>Architecture &amp; Implementation</h3>
+<p>The following Python implementation demonstrates a production-grade async prompt router and cascade engine. It uses FastAPI, an async HTTP client for model endpoints, and a deterministic fallback structure.</p>
+<p>```python
+import asyncio
+import logging
+import time
+from enum import Enum
+from typing import Any, Dict, List, Optional
+import httpx
+from pydantic import BaseModel, Field</p>
+<p>logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("PromptRouter")</p>
+<p>class ModelTier(str, Enum):
+    CACHE = "cache"
+    LOCAL_SPECIALIST = "local-llama-8b"
+    FRONTIER = "frontier-claude-3-5"</p>
+<p>class InferenceRequest(BaseModel):
+    user_id: str
+    prompt: str
+    max_tokens: int = Field(default=500, ge=1, le=2048)
+    temperature: float = Field(default=0.1, ge=0.0, le=1.0)</p>
+<p>class InferenceResponse(BaseModel):
+    content: str
+    tier_used: ModelTier
+    latency_ms: float
+    token_count: int</p>
+<p>class PromptRouterEngine:
+    def <strong>init</strong>(self, local_url: str, frontier_client: httpx.AsyncClient, confidence_threshold: float = 0.85):
+        self.local_url = local_url
+        self.frontier_client = frontier_client
+        self.confidence_threshold = confidence_threshold
+        # Pre-compile structural regex or load lightweight intent classifiers here</p>
+<pre><code>async def _query_local_model(self, request: InferenceRequest) -&gt; Dict[str, Any]:
+    payload = {
+        "model": "meta-llama/Meta-Llama-3-8B-Instruct",
+        "messages": [{"role": "user", "content": request.prompt}],
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+        "logprobs": True,
+        "top_logprobs": 1
+    }
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.post(f"{self.local_url}/v1/chat/completions", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+def _calculate_confidence(self, local_response: Dict[str, Any]) -&gt; float:
+    """
+    Derive a proxy confidence score from token logprobs returned by the local model.
+    Lower negative logprobs indicate higher model certainty.
+    """
+    try:
+        choices = local_response.get("choices", [])
+        if not choices:
+            return 0.0
+
+        logprobs = choices[0].get("logprobs", {}).get("content", [])
+        if not logprobs:
+            return 0.5 # Default middle ground if logprobs are stripped
+
+        # Average the exponential of logprobs to get pseudo-probabilities
+        import math
+        prob_sum = sum(math.exp(lp.get("logprob", -5.0)) for lp in logprobs)
+        avg_confidence = prob_sum / len(logprobs)
+        return min(max(avg_confidence,
+</code></pre>
+    </article>
+  </main>
+</body>
+</html>
